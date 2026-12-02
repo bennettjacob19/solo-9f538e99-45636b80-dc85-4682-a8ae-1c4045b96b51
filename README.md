@@ -34,7 +34,8 @@ python3 scripts/smoke.py http://127.0.0.1:8000
 | 整批通过 | 所有对象记为**可转换**。 |
 | 整批被拒 | 在剩余预算内二分拆分复查。子分组被拒继续拆；子分组通过则其中的对象可转换。 |
 | 单对象被拒 | 只有**单独发送且收到有效 Failure 回包**的对象才记为**不兼容**。 |
-| 超时 / 非 200 / 非 JSON / 无效回包 | 受影响对象记为**待核实**，绝不据此判不兼容。 |
+| 超时 | 每次 HTTP 回调从发起请求（含建连）到**收齐整个回包正文**都受 `WEBHOOK_TIMEOUT_SECONDS` 总时限约束；分段发送、相邻段间隔很短但整体超过时限的回包同样会超时。到期即中断读取并释放连接，本次实发仍计 1 次额度，该组记为**待核实**且**不再拆分**；其他组继续使用本轮剩余额度复查，每组从自身发起时重新计时。 |
+| 非 200 / 非 JSON / 无效回包 | 受影响对象记为**待核实**，绝不据此判不兼容；多对象分组同样不继续拆分。 |
 | 预算用尽 | 还没拿到证据的对象记为**待核实**，`budget_exhausted` 置真，页面显示“预算已用尽”。 |
 
 页面展示首批 UID 与结论、逐项结论与原因、每次请求的记录（序号、范围、UID、
@@ -55,7 +56,12 @@ Webhook 拒绝整批时可能只是因为其中一个对象，甚至可能是回
 - 仍带 `spec.retention.legacyDays`、`spec.storage.legacyVolume` 或
   `spec.legacyBackupPath` 的对象会被**整批明确拒绝**，消息里点名对象和字段。
 - 演示用故障注解 `demo.platform.local/fault`：`reorder`（结果错序）、
-  `wrong-uid`（UID 不匹配）、`bad-count`（少返回一个结果）、`slow`（延迟响应）。
+  `wrong-uid`（UID 不匹配）、`bad-count`（少返回一个结果）、`slow`（整体延迟响应）、
+  `slow-chunks`（把成功回包按小数据块分段慢发：相邻两段间隔很短，但收齐整个正文
+  超过预检的总时限，用于演示分段慢回包超时）。`slow-chunks` 的节奏由
+  `WEBHOOK_SLOW_CHUNKS_SECONDS` / `WEBHOOK_SLOW_CHUNK_INTERVAL` /
+  `WEBHOOK_SLOW_CHUNK_SIZE` 控制；compose 默认每 0.8 秒发一个 64 字节块，整包约
+  11 秒收齐，而预检侧 `WEBHOOK_TIMEOUT_SECONDS=10`。
 
 样例文件：
 
@@ -64,6 +70,7 @@ Webhook 拒绝整批时可能只是因为其中一个对象，甚至可能是回
 | `samples/backup-policies.json` | 5 个对象，2 个旧策略被拒；充足预算下逐项定位 |
 | `samples/healthy-batch.json` | 2 个对象全部可转换，1 次请求通过 |
 | `samples/reorder-demo.json` | 回包错序 → 无效回包 → 全部待核实 |
+| `samples/slow-chunks-demo.json` | 整批先被拒，拆出的慢子组分段慢回包 → 总时限超时 → 该组待核实、停止拆分；另一组用剩余预算复查 |
 
 页面上的三个“样例”按钮直接填入这些内容。
 
@@ -86,7 +93,7 @@ Webhook 拒绝整批时可能只是因为其中一个对象，甚至可能是回
 ## 验证
 
 ```bash
-python3 -m pytest tests -q          # 38 个单元/集成测试
+python3 -m pytest tests -q          # 44 个单元/集成测试
 python3 scripts/smoke.py http://127.0.0.1:8000
 ```
 

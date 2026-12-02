@@ -60,6 +60,7 @@
         <button type="button" class="ghost" data-sample="legacy">样例：含旧策略</button>
         <button type="button" class="ghost" data-sample="healthy">样例：全部可转换</button>
         <button type="button" class="ghost" data-sample="reorder">样例：回包错序</button>
+        <button type="button" class="ghost" data-sample="slowchunks">样例：分段慢回包</button>
         <span class="actions-note" id="form-status"></span>
       </div>
     </form>
@@ -70,6 +71,7 @@
         <li>首批整批发给 webhook；响应必须 UID 匹配，且转换结果的数量、顺序、资源身份和目标版本全部一致。</li>
         <li>整批被拒后在剩余预算内二分复查；只有<strong>单对象请求收到明确拒绝</strong>才判为不兼容。</li>
         <li>超时、无效回包、非 200 响应或预算用尽，缺少证据的对象一律记为<strong>待核实</strong>。</li>
+        <li>每次回调从发起到<strong>收齐整个回包正文</strong>都受 <code>WEBHOOK_TIMEOUT_SECONDS</code> 总时限约束；分段慢回包超时后该次实发仍计 1 次额度，该组停止拆分。</li>
       </ul>
     </section>
   </main>

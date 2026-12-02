@@ -4,17 +4,21 @@
 Usage:
     python3 scripts/smoke.py [BASE_URL]
 
-Runs three scenarios through the JSON API and asserts the expected summaries:
+Runs four scenarios through the JSON API and asserts the expected summaries:
 
 1. healthy batch      -> all compatible, 1 request
 2. legacy batch       -> old policies pinpointed, compatible peers cleared
 3. reorder fault demo -> invalid response, everything unverified
+4. slow-chunks demo   -> segmented body outlasts the total timeout: the slow
+                         group stays unverified and is not split, while the
+                         other group keeps the remaining budget
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -74,6 +78,33 @@ def main() -> int:
         failures += 1
     if reorder["summary"]["unverified"] != 2:
         print("  FAIL: invalid response must leave both objects unverified")
+        failures += 1
+
+    slow_started = time.monotonic()
+    slow = call(base_url, load("slow-chunks-demo.json"), 20)
+    slow_elapsed = time.monotonic() - slow_started
+    print("slow-chunks:", slow["requests_used"], slow["summary"], f"({slow_elapsed:.1f}s)")
+    slow_by_name = {o["name"]: o for o in slow["objects"]}
+    if slow_by_name["slow-streaming-db"]["status"] != "unverified":
+        print("  FAIL: segmented slow reply must leave the slow group unverified")
+        failures += 1
+    if "超时" not in slow_by_name["slow-streaming-db"]["reason"]:
+        print("  FAIL: slow group reason must report a timeout")
+        failures += 1
+    if slow_by_name["weekly-archive"]["status"] != "incompatible":
+        print("  FAIL: other groups must keep using the remaining budget")
+        failures += 1
+    if slow_by_name["ci-cache"]["status"] != "compatible":
+        print("  FAIL: healthy objects in the other branch must be cleared")
+        failures += 1
+    timeout_requests = [r for r in slow["requests"] if r["outcome"] == "error"]
+    if len(timeout_requests) != 1 or timeout_requests[0]["object_indexes"] != [1, 2]:
+        print("  FAIL: exactly the slow subgroup must record one timed-out request")
+        failures += 1
+    # The slow group must not be split: no single-object requests for #1/#2.
+    if any(len(r["object_indexes"]) == 1 and r["object_indexes"][0] in (1, 2)
+           for r in slow["requests"]):
+        print("  FAIL: timed-out group must not be split further")
         failures += 1
 
     if failures:

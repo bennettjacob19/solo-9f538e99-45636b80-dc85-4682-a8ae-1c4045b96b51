@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -131,6 +132,83 @@ def probe(webhook, objects, budget=20, timeout=1.0):
         timeout_seconds=timeout,
         transport=transport,
     )
+
+
+class ChunkedWebhook:
+    """Webhook that streams replies in small chunks with short pauses.
+
+    ``slow`` names are served as a segmented success body: every inter-chunk
+    gap is below the client timeout, but the whole body takes longer than the
+    total deadline to arrive. Rejected groups (containing a ``legacy`` name)
+    reply immediately, mirroring the sample webhook behaviour.
+    """
+
+    def __init__(
+        self,
+        slow: set[str] | None = None,
+        legacy: set[str] | None = None,
+        *,
+        chunk_interval: float = 0.05,
+        chunk_size: int = 32,
+    ) -> None:
+        self.slow = slow or set()
+        self.legacy = legacy or set()
+        self.chunk_interval = chunk_interval
+        self.chunk_size = chunk_size
+        self.calls: list[list[str]] = []
+        self.timings: list[tuple[float, float]] = []
+
+    def _segments(self, payload: bytes):
+        def generator():
+            for index, i in enumerate(range(0, len(payload), self.chunk_size)):
+                if index:
+                    time.sleep(self.chunk_interval)
+                yield payload[i : i + self.chunk_size]
+
+        return generator()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        document = json.loads(request.content)
+        review = document["request"]
+        names = [o["metadata"]["name"] for o in review["objects"]]
+        self.calls.append(names)
+        self.timings.append((time.monotonic(), time.monotonic()))
+        uid = review["uid"]
+
+        blocking = [n for n in names if n in self.legacy]
+        if blocking:
+            return httpx.Response(
+                200,
+                json={
+                    "apiVersion": "apiextensions.k8s.io/v1",
+                    "kind": "ConversionReview",
+                    "response": {
+                        "uid": uid,
+                        "result": {
+                            "status": "Failure",
+                            "message": f"cannot convert {', '.join(blocking)}",
+                        },
+                    },
+                },
+            )
+
+        converted = [convert(o) for o in review["objects"]]
+        review_doc = {
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "ConversionReview",
+            "response": {
+                "uid": uid,
+                "convertedObjects": converted,
+                "result": {"status": "Success"},
+            },
+        }
+        if any(n in self.slow for n in names):
+            return httpx.Response(
+                200,
+                content=self._segments(json.dumps(review_doc).encode("utf-8")),
+                headers={"content-type": "application/json"},
+            )
+        return httpx.Response(200, json=review_doc)
 
 
 # --------------------------------------------------------------------------- #
@@ -435,3 +513,92 @@ def test_batch_outcome_preserved_for_display():
     assert report.batch_uid == report.requests[0].uid
     assert report.batch_reason
     assert report.requests[0].scope == "batch"
+
+
+# --------------------------------------------------------------------------- #
+# Total-deadline timeout (segmented / chunked response bodies)
+# --------------------------------------------------------------------------- #
+
+def test_segmented_slow_body_times_out_even_though_each_gap_is_short():
+    # 60ms chunks with 50ms gaps: no single pause exceeds the 0.35s timeout,
+    # but the full body needs roughly 1.2s to arrive.
+    webhook = ChunkedWebhook(slow={"a", "b"}, chunk_interval=0.05, chunk_size=24)
+    started = time.monotonic()
+    report = probe(webhook, [make_object("a"), make_object("b")], budget=3, timeout=0.35)
+    elapsed = time.monotonic() - started
+
+    assert report.requests_used == 1  # the timed-out attempt still counts once
+    assert report.summary() == {"compatible": 0, "incompatible": 0, "unverified": 2}
+    assert all("超时" in f.reason for f in report.objects)
+    assert report.batch_outcome == "error"
+    assert report.requests[0].outcome == "error"
+    # Interrupted at the total deadline, not after waiting for every chunk.
+    assert elapsed < 1.0
+    assert any("停止拆分" in note for note in report.notes)
+
+
+def test_timeout_on_subgroup_stops_splitting_and_preserves_sibling_evidence():
+    objects = [make_object(n) for n in "abcd"]
+    webhook = ChunkedWebhook(
+        slow={"a", "b"}, legacy={"c"}, chunk_interval=0.05, chunk_size=24
+    )
+    report = probe(webhook, objects, budget=20, timeout=0.35)
+
+    by_name = {f.candidate.name: f for f in report.objects}
+    # The slow half ([a, b]) times out and is never split further.
+    assert by_name["a"].status == by_name["b"].status == "unverified"
+    assert all("超时" in f.reason for f in (by_name["a"], by_name["b"]))
+    # The other half keeps using the remaining budget with fresh deadlines.
+    assert by_name["c"].status == "incompatible"
+    assert by_name["d"].status == "compatible"
+    # Batch rejected immediately; timeout appears on a group request only.
+    assert report.requests[0].outcome == "rejected"
+    timeout_requests = [r for r in report.requests if r.outcome == "error"]
+    assert len(timeout_requests) == 1
+    assert timeout_requests[0].scope == "group"
+    assert timeout_requests[0].object_indexes == [1, 2]
+    # Nothing was sent for the timed-out group's would-be halves.
+    assert not any(len(r.object_indexes) == 1 and r.object_indexes[0] in (1, 2)
+                   for r in report.requests)
+
+
+def test_each_callback_deadline_starts_when_that_request_is_sent():
+    # Two slow attempts in different branches (subgroup [a, b] and single d),
+    # each slower than the 0.25s deadline but far below twice it: a shared
+    # clock would kill the later attempt early; per-request timers let both run
+    # their full deadline. The batch and the other branch reject immediately.
+    objects = [make_object(n) for n in "abcd"]
+    webhook = ChunkedWebhook(
+        slow={"a", "b", "d"},
+        legacy={"c"},
+        chunk_interval=0.04,
+        chunk_size=16,
+    )
+    started = time.monotonic()
+    report = probe(webhook, objects, budget=8, timeout=0.25)
+    elapsed = time.monotonic() - started
+
+    # batch reject -> [a,b] timeout -> [c,d] reject -> c single reject ->
+    # d single slow timeout.
+    assert report.requests_used == 5
+    assert [r.outcome for r in report.requests] == [
+        "rejected",
+        "error",
+        "rejected",
+        "rejected",
+        "error",
+    ]
+    by_name = {f.candidate.name: f for f in report.objects}
+    assert by_name["c"].status == "incompatible"
+    assert by_name["a"].status == by_name["b"].status == by_name["d"].status == "unverified"
+    # Each timed-out callback got its own ~0.25s window rather than a shared one.
+    assert elapsed >= 0.45
+    assert elapsed < 1.2
+
+
+def test_chunked_body_finished_in_time_is_accepted_normally():
+    webhook = ChunkedWebhook(slow={"a", "b"}, chunk_interval=0.01, chunk_size=32)
+    report = probe(webhook, [make_object("a"), make_object("b")], budget=3, timeout=2.0)
+    assert report.requests_used == 1
+    assert report.batch_outcome == "accepted"
+    assert report.summary() == {"compatible": 2, "incompatible": 0, "unverified": 0}

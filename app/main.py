@@ -38,6 +38,7 @@ SAMPLE_FILES = {
     "legacy": "backup-policies.json",
     "healthy": "healthy-batch.json",
     "reorder": "reorder-demo.json",
+    "slowchunks": "slow-chunks-demo.json",
 }
 SAMPLES = {
     key: (SAMPLE_DIR / filename).read_text(encoding="utf-8")

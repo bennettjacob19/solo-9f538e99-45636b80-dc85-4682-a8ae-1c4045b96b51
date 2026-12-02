@@ -15,11 +15,26 @@ Decision rules (see README for the full contract):
   the only evidence that marks it incompatible.
 * Timeouts, transport errors, invalid responses and budget exhaustion leave the
   affected objects as ``unverified``.
+
+Timeout semantics (``timeout_seconds``):
+
+* The limit is a *total* deadline for each HTTP callback, measured from the
+  moment the request is started until the **whole response body** has been read
+  (connect + sending the request + waiting for headers + reading every body
+  chunk).  A webhook that streams the body in short-spaced segments therefore
+  cannot outlive the deadline: an inter-segment pause below the limit does not
+  reset the clock.
+* On expiry the read is interrupted, the connection is released/closed and the
+  attempt counts as one real callback.  The affected group is marked
+  ``unverified`` and is never split on a timeout; the other groups keep using
+  the remaining budget, and each new callback starts its own deadline at the
+  moment it is sent.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -514,7 +529,12 @@ class ConversionProber:
                 finding.status = "unverified"
                 finding.reason = f"{reason}（第 {seq} 次请求未取得有效证据）"
                 finding.evidence_requests.append(seq)
-            self.report.notes.append(f"{self._label(group)}：{reason}，相关结论记为待核实")
+            if len(group) > 1:
+                self.report.notes.append(
+                    f"{self._label(group)}：{reason}，停止拆分该组，相关结论记为待核实"
+                )
+            else:
+                self.report.notes.append(f"{self._label(group)}：{reason}，结论记为待核实")
             return "error"
 
         try:
@@ -543,7 +563,12 @@ class ConversionProber:
                 finding.status = "unverified"
                 finding.reason = f"{reason}（第 {seq} 次请求）"
                 finding.evidence_requests.append(seq)
-            self.report.notes.append(f"{self._label(group)}：{reason}，相关结论记为待核实")
+            if len(group) > 1:
+                self.report.notes.append(
+                    f"{self._label(group)}：{reason}，停止拆分该组，相关结论记为待核实"
+                )
+            else:
+                self.report.notes.append(f"{self._label(group)}：{reason}，结论记为待核实")
             return "invalid"
 
         record = RequestRecord(
@@ -605,38 +630,108 @@ class ConversionProber:
         return f"分组 [{indexes}]"
 
     def _post(self, review: dict[str, Any]) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"timeout": self.timeout_seconds}
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
+        """Send one ConversionReview and read the full body under a total deadline.
+
+        ``timeout_seconds`` bounds the whole callback — from request start
+        (connection included) until the entire response body has been received.
+        The body is consumed chunk by chunk so a webhook that dribbles the reply
+        in short-spaced segments cannot run past the deadline merely because no
+        single inter-chunk pause is long enough to trip the read timeout.
+
+        A watchdog timer closes the underlying client at the hard deadline to
+        interrupt a socket read that is still blocked, which releases the
+        connection immediately.
+        """
+        timeout = httpx.Timeout(self.timeout_seconds)
+        client = httpx.Client(timeout=timeout, transport=self._transport)
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + self.timeout_seconds
+        timed_out = {"flag": False}
+        watchdog = threading.Timer(
+            self.timeout_seconds, self._on_deadline, args=(client, timed_out)
+        )
+        watchdog.daemon = True
         try:
-            with httpx.Client(**kwargs) as client:
-                resp = client.post(
-                    self.webhook_url,
-                    json=review,
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
-                )
-        except httpx.TimeoutException:
-            return {"error": "Webhook 请求超时", "status_code": None, "document": None}
+            watchdog.start()
+            with client.stream(
+                "POST",
+                self.webhook_url,
+                json=review,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            ) as resp:
+                status_code = resp.status_code
+                for chunk in resp.iter_bytes():
+                    chunks.append(chunk)
+                    if time.monotonic() >= deadline:
+                        # Body still arriving after the total deadline: stop
+                        # reading and release this connection right away.
+                        timed_out["flag"] = True
+                        raise httpx.ReadTimeout(
+                            f"读取回包正文总耗时超过 {self.timeout_seconds:g} 秒总时限",
+                            request=resp.request,
+                        )
+                # Whole body received in time: the watchdog must not fire anymore.
+                watchdog.cancel()
+        except httpx.TimeoutException as exc:
+            timed_out["flag"] = True
+            return {
+                "error": f"Webhook 请求超时（总时限 {self.timeout_seconds:g} 秒）：{exc}",
+                "status_code": None,
+                "document": None,
+            }
         except httpx.HTTPError as exc:
+            if timed_out["flag"]:
+                return {
+                    "error": (
+                        f"Webhook 请求超时（总时限 {self.timeout_seconds:g} 秒）："
+                        "收齐回包正文前已到总时限，已中断读取并释放连接"
+                    ),
+                    "status_code": None,
+                    "document": None,
+                }
             return {"error": f"Webhook 请求失败：{exc}", "status_code": None, "document": None}
         except Exception as exc:  # noqa: BLE001 - one probe must not abort the batch
+            if timed_out["flag"]:
+                return {
+                    "error": (
+                        f"Webhook 请求超时（总时限 {self.timeout_seconds:g} 秒）："
+                        "收齐回包正文前已到总时限，已中断读取并释放连接"
+                    ),
+                    "status_code": None,
+                    "document": None,
+                }
             return {"error": f"Webhook 调用异常：{exc}", "status_code": None, "document": None}
+        finally:
+            watchdog.cancel()
+            client.close()
 
-        if resp.status_code != 200:
+        if status_code != 200:
             return {
-                "error": f"Webhook 返回 HTTP {resp.status_code}",
-                "status_code": resp.status_code,
+                "error": f"Webhook 返回 HTTP {status_code}",
+                "status_code": status_code,
                 "document": None,
             }
         try:
-            document = resp.json()
-        except ValueError:
+            document = json.loads(b"".join(chunks).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
             return {
                 "error": "Webhook 回包不是合法 JSON",
-                "status_code": resp.status_code,
+                "status_code": status_code,
                 "document": None,
             }
-        return {"error": None, "status_code": resp.status_code, "document": document}
+        return {"error": None, "status_code": status_code, "document": document}
+
+    @staticmethod
+    def _on_deadline(client: httpx.Client, state: dict[str, bool]) -> None:
+        """Watchdog callback: interrupt a blocked read and release the connection."""
+        state["flag"] = True
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - timer thread must never raise
+            pass
 
 
 def run_probe(

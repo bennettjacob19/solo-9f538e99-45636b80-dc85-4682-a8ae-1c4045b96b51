@@ -136,3 +136,61 @@ def test_json_api_returns_structured_report(client):
     assert by_name["weekly-archive"]["status"] == "incompatible"
     assert by_name["legacy-fileserver"]["status"] == "incompatible"
     assert body["batch_outcome"] == "rejected"
+
+
+def test_segmented_slow_reply_times_out_and_stops_splitting(client, monkeypatch):
+    """End-to-end through the JSON API with the real sample webhook.
+
+    The webhook streams the slow subgroup's success body in short-spaced
+    chunks; the full body outlasts the total deadline even though no single
+    inter-chunk pause does. The batch itself is rejected immediately because it
+    also contains a legacy object.
+    """
+    monkeypatch.setattr(
+        "sample_webhook.main.SLOW_CHUNKS_SECONDS", 0.6
+    )
+    monkeypatch.setattr("sample_webhook.main.SLOW_CHUNK_INTERVAL", 0.05)
+    monkeypatch.setattr(page_app, "WEBHOOK_TIMEOUT_SECONDS", 0.3)
+    objects = json.loads((SAMPLES / "slow-chunks-demo.json").read_text())
+
+    response = client.post(
+        "/api/convert-check",
+        json={"objects": objects, "target_api_version": TARGET, "max_requests": 20},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    by_name = {o["name"]: o for o in body["objects"]}
+
+    # First request: whole batch rejected quickly (legacy field present).
+    assert body["batch_outcome"] == "rejected"
+    # Slow half: segmented body exceeds the total deadline -> unverified,
+    # and that group is never split (no single-object requests for it).
+    assert by_name["slow-streaming-db"]["status"] == "unverified"
+    assert "超时" in by_name["slow-streaming-db"]["reason"]
+    assert by_name["tenant-config"]["status"] == "unverified"
+    # Other half keeps the remaining budget and reaches individual evidence.
+    assert by_name["weekly-archive"]["status"] == "incompatible"
+    assert by_name["ci-cache"]["status"] == "compatible"
+    timeout_records = [r for r in body["requests"] if r["outcome"] == "error"]
+    assert len(timeout_records) == 1
+    assert timeout_records[0]["object_indexes"] == [1, 2]
+    assert timeout_records[0]["scope"] == "group"
+    # The timed-out attempt still consumed one unit of the budget.
+    assert body["requests_used"] == len(body["requests"])
+    assert any("停止拆分" in note for note in body["notes"])
+
+
+def test_segmented_slow_reply_renders_on_html_page(client, monkeypatch):
+    monkeypatch.setattr("sample_webhook.main.SLOW_CHUNKS_SECONDS", 0.6)
+    monkeypatch.setattr("sample_webhook.main.SLOW_CHUNK_INTERVAL", 0.05)
+    monkeypatch.setattr(page_app, "WEBHOOK_TIMEOUT_SECONDS", 0.3)
+    objects = json.loads((SAMPLES / "slow-chunks-demo.json").read_text())
+
+    response = post_batch(client, objects, budget=20)
+    assert response.status_code == 200
+    html = response.text
+    assert "整批被拒，已分组复查" in html
+    assert "超时" in html
+    assert "停止拆分" in html
+    assert "slow-streaming-db" in html
+    assert "weekly-archive" in html

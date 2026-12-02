@@ -132,6 +132,7 @@
               {% if record.outcome == 'accepted' %}<span class="tag ok">Success</span>
               {% elif record.outcome == 'rejected' %}<span class="tag bad">Failure</span>
               {% elif record.outcome == 'invalid' %}<span class="tag unknown">无效</span>
+              {% elif '超时' in record.reason %}<span class="tag unknown">超时</span>
               {% else %}<span class="tag unknown">错误</span>{% endif %}
               {% if record.status_code %} <span class="muted">HTTP {{ record.status_code }}</span>{% endif %}
             </td>

@@ -5,6 +5,11 @@ services:
       dockerfile: Dockerfile.webhook
     environment:
       WEBHOOK_SLOW_SECONDS: "30"
+      # slow-chunks demo: 0.8s gaps stay below the 10s read deadline, but the
+      # full segmented body (~14 chunks) takes ~11s — past the total timeout.
+      WEBHOOK_SLOW_CHUNKS_SECONDS: "12"
+      WEBHOOK_SLOW_CHUNK_INTERVAL: "0.8"
+      WEBHOOK_SLOW_CHUNK_SIZE: "64"
     ports:
       - "8080:8080"
     healthcheck:

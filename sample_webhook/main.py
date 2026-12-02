@@ -10,7 +10,10 @@ exercise the pre-check page:
   result — they must be migrated before upgrading.
 * Demo fault annotations under ``demo.platform.local/fault`` can force a
   mis-ordered response (``reorder``), a UID mismatch (``wrong-uid``), a truncated
-  result (``bad-count``), or a slow response (``slow``).
+  result (``bad-count``), a slow response (``slow``), or a **segmented slow
+  response** (``slow-chunks``): the body is streamed in many small chunks with
+  short pauses, so each inter-chunk gap stays below the client timeout but the
+  full body takes longer than ``WEBHOOK_TIMEOUT_SECONDS`` to arrive.
 
 The service intentionally echoes the request UID for every request; the pre-check
 validates that echo before trusting any result.
@@ -18,12 +21,14 @@ validates that echo before trusting any result.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 
 from fastapi import Body, FastAPI
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 API_GROUP = "backup.example.com"
 SOURCE_VERSION = "v1alpha1"
@@ -31,6 +36,12 @@ TARGET_VERSION = "v2"
 TARGET_API_VERSION = f"{API_GROUP}/{TARGET_VERSION}"
 FAULT_ANNOTATION = "demo.platform.local/fault"
 SLOW_SECONDS = float(os.environ.get("WEBHOOK_SLOW_SECONDS", "30"))
+# Total time a ``slow-chunks`` reply takes to finish streaming. Defaults are
+# chosen so the body outlasts the pre-check's WEBHOOK_TIMEOUT_SECONDS (10s in
+# docker-compose.yml) while every inter-chunk gap stays well below it.
+SLOW_CHUNKS_SECONDS = float(os.environ.get("WEBHOOK_SLOW_CHUNKS_SECONDS", "12"))
+SLOW_CHUNK_INTERVAL = float(os.environ.get("WEBHOOK_SLOW_CHUNK_INTERVAL", "0.8"))
+SLOW_CHUNK_SIZE = int(os.environ.get("WEBHOOK_SLOW_CHUNK_SIZE", "64"))
 
 app = FastAPI(title="Sample CRD conversion webhook")
 
@@ -41,6 +52,44 @@ def _annotations(obj: dict[str, Any]) -> dict[str, Any]:
         return {}
     annotations = meta.get("annotations")
     return annotations if isinstance(annotations, dict) else {}
+
+
+def _request_faults(document: Any) -> set[str]:
+    """Collect the demo fault annotations carried by a ConversionReview request."""
+    request = document.get("request") if isinstance(document, dict) else None
+    objects = request.get("objects") if isinstance(request, dict) else None
+    if not isinstance(objects, list):
+        return set()
+    faults: set[str] = set()
+    for obj in objects:
+        if isinstance(obj, dict):
+            fault = _annotations(obj).get(FAULT_ANNOTATION)
+            if fault:
+                faults.add(fault)
+    return faults
+
+
+async def _chunked_body(payload: bytes) -> AsyncIterator[bytes]:
+    """Yield ``payload`` in small chunks with short, even pauses between them.
+
+    The chunks are tiny and the pauses short, so no single read on the client
+    side stalls for long; the body as a whole nevertheless takes
+    ``WEBHOOK_SLOW_CHUNKS_SECONDS`` to arrive — past the pre-check's total
+    deadline when the defaults are used.
+    """
+    chunk_size = SLOW_CHUNK_SIZE
+    pieces = [payload[i : i + chunk_size] for i in range(0, len(payload), chunk_size)]
+    if len(pieces) < 2:
+        yield payload
+        return
+    gap = min(
+        SLOW_CHUNK_INTERVAL,
+        SLOW_CHUNKS_SECONDS / (len(pieces) - 1),
+    )
+    for index, piece in enumerate(pieces):
+        if index:
+            await asyncio.sleep(gap)
+        yield piece
 
 
 def _failure(uid: str, message: str) -> dict[str, Any]:
@@ -124,11 +173,7 @@ def handle_review(document: Any) -> JSONResponse:
     if not isinstance(objects, list) or not objects:
         return JSONResponse({"error": "request.objects must be a non-empty array"}, status_code=400)
 
-    faults = {
-        _annotations(obj).get(FAULT_ANNOTATION)
-        for obj in objects
-        if isinstance(obj, dict) and _annotations(obj).get(FAULT_ANNOTATION)
-    }
+    faults = _request_faults(document)
     if "slow" in faults:
         time.sleep(SLOW_SECONDS)
 
@@ -184,8 +229,20 @@ def handle_review(document: Any) -> JSONResponse:
 
 
 @app.post("/convert")
-async def convert(document: Any = Body(default=None)) -> JSONResponse:
-    return handle_review(document)
+async def convert(document: Any = Body(default=None)):
+    response = handle_review(document)
+    # Only a successful ConversionReview is streamed: explicit Failure replies
+    # (e.g. a rejected batch) still come back immediately so the pre-check can
+    # proceed to split the group and hit the slow subgroup on its own request.
+    faults = _request_faults(document)
+    if "slow-chunks" in faults and response.status_code == 200:
+        body = response.body
+        return StreamingResponse(
+            _chunked_body(body),
+            status_code=response.status_code,
+            media_type="application/json",
+        )
+    return response
 
 
 @app.get("/healthz")
